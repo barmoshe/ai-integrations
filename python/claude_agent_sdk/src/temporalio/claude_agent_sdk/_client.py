@@ -14,7 +14,10 @@ from claude_agent_sdk import (
     UserMessage,
 )
 
-from temporalio.claude_agent_sdk._constants import MAX_WORKER_CONNECT_ATTEMPTS
+from temporalio.claude_agent_sdk._constants import (
+    MAX_RECONNECTS_PER_TURN,
+    MAX_WORKER_CONNECT_ATTEMPTS,
+)
 from temporalio.claude_agent_sdk._transport import TemporalTransport
 from temporalio.exceptions import ActivityError, ApplicationError, CancelledError
 
@@ -53,6 +56,7 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
         self._reply_id = options.resume_session_at
         self._prompt: str | None = None
         self._disabled_mcp_servers: dict[str, None] = {}
+        self._reconnects = 0  # Within the turn in progress
 
         self._temporal_transport = TemporalTransport(options, **transport_kwargs)
         super().__init__(options, transport=self._temporal_transport)
@@ -122,7 +126,7 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
                 await super().query(prompt, session_id)
                 return
             except ActivityError as error:
-                if _should_raise(error):
+                if _should_raise(error) or not self._may_reconnect():
                     raise
 
                 await self.disconnect()
@@ -175,13 +179,21 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
 
                         self._prompt = None
                         reply_id = None
+                        self._reconnects = 0
                         await self._temporal_transport.after_turn()
                     yield message
                 return
             except ActivityError as error:
-                if _should_raise(error):
+                if _should_raise(error) or not self._may_reconnect():
                     raise
 
                 await self.disconnect()
                 await self.connect(self._prompt)
                 reply_id = None
+
+    def _may_reconnect(self) -> bool:
+        """Count a reconnect, unless this turn has used them all; a failure that keeps coming back then reaches the caller."""
+        if self._reconnects >= MAX_RECONNECTS_PER_TURN:
+            return False
+        self._reconnects += 1
+        return True

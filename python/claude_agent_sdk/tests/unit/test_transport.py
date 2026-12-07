@@ -9,7 +9,7 @@ import json
 import sys
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from claude_agent_sdk import (
@@ -29,9 +29,11 @@ from temporalio.claude_agent_sdk import (
     TemporalClaudeSDKClient,
     TemporalTransport,
 )
+from temporalio.claude_agent_sdk._client import (
+    _should_raise,  # pyright: ignore[reportPrivateUsage]
+)
+from temporalio.claude_agent_sdk._constants import MAX_RECONNECTS_PER_TURN, WRITE
 from temporalio.client import Client, WorkflowFailureError
-from temporalio.claude_agent_sdk._client import _should_raise  # pyright: ignore[reportPrivateUsage]
-from temporalio.claude_agent_sdk._constants import WRITE
 from temporalio.exceptions import (
     ActivityError,
     ApplicationError,
@@ -170,6 +172,37 @@ def test_the_recovering_client_rejects_no_session_persistence() -> None:
 
     with pytest.raises(ApplicationError, match="no-session-persistence"):
         TemporalClaudeSDKClient(options)
+
+
+def test_a_session_store_is_rejected() -> None:
+    from claude_agent_sdk import InMemorySessionStore
+
+    options = ClaudeAgentOptions(session_store=InMemorySessionStore())
+    with pytest.raises(ApplicationError, match="session_store"):
+        TemporalTransport(options)
+
+
+@pytest.mark.skipif(
+    "client_app" not in ClaudeAgentOptions.__dataclass_fields__,
+    reason="this Claude Agent SDK has no client_app option",
+)
+def test_the_cli_gets_the_client_app_over_the_options_env() -> None:
+    options = cast(Any, ClaudeAgentOptions)(
+        client_app="example/1.0", env={"CLAUDE_AGENT_SDK_CLIENT_APP": "other/2.0"}
+    )
+
+    env = TemporalTransport(options)._connect_input().env
+
+    # As in the Claude Agent SDK, the option wins over options.env.
+    assert env["CLAUDE_AGENT_SDK_CLIENT_APP"] == "example/1.0"
+
+
+def test_the_client_reconnects_a_bounded_number_of_times_per_turn() -> None:
+    client = TemporalClaudeSDKClient(ClaudeAgentOptions())
+
+    allowed = [client._may_reconnect() for _ in range(MAX_RECONNECTS_PER_TURN + 1)]  # pyright: ignore[reportPrivateUsage]
+
+    assert allowed == [True] * MAX_RECONNECTS_PER_TURN + [False]
 
 
 def test_settings_are_json_not_a_file_path() -> None:

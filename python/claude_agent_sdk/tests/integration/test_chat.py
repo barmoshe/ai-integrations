@@ -23,6 +23,7 @@ from temporalio.api.enums.v1 import EventType
 from temporalio.api.workflowservice.v1 import ResetWorkflowExecutionRequest
 from temporalio.claude_agent_sdk import (
     ClaudeAgentSDKPlugin,
+    ConnectActivityInput,
     ConnectionHooks,
     Output,
     SubprocessConnector,
@@ -31,6 +32,7 @@ from temporalio.claude_agent_sdk._constants import (
     CLOSE_OPTIONS,
     CONNECT_OPTIONS,
     END_INPUT_OPTIONS,
+    MAX_RECONNECTS_PER_TURN,
     READ_OPTIONS,
     WRITE,
     WRITE_OPTIONS,
@@ -303,6 +305,11 @@ async def test_losing_claude_code_during_a_model_call_repeats_the_turn(
     await crash
 
     assert results(messages) == [["Hi."]]
+    if sig == signal.SIGTERM and harness.asked == ["hello"]:
+        # A newer Claude Code (2.1.330, bundled with claude-agent-sdk 0.2.187)
+        # finishes the model call in flight when terminated, so the turn ends
+        # without being repeated. 2.1.301 exits at once.
+        return
     assert harness.asked == ["hello", "hello"]
     assert len(harness.cli_pids()) == 2
 
@@ -392,6 +399,42 @@ async def test_a_worker_run_returns_once_the_plugin_stopped_claude_code(
 
     assert harness.running() == []
     assert asyncio.all_tasks() - tasks_before == set()
+
+
+async def test_a_failure_that_keeps_coming_back_reaches_the_caller(
+    harness: Harness,
+) -> None:
+    connects = 0
+
+    class UnavailableConnector:
+        """Starts Claude Code as the default connector does, then fails every prompt with a retryable error."""
+
+        async def connect(self, request: ConnectActivityInput) -> Any:
+            nonlocal connects
+            connects += 1
+            transport = await SubprocessConnector().connect(request)
+            write = transport.write
+
+            async def unavailable(data: str) -> None:
+                lines = [json.loads(line) for line in data.splitlines() if line]
+                if any(line.get("type") == "user" for line in lines):
+                    raise ApplicationError("The sandbox answered 503")
+                await write(data)
+
+            setattr(transport, "write", unavailable)
+            return transport
+
+    harness.plugin = ClaudeAgentSDKPlugin(connector=UnavailableConnector())
+
+    with pytest.raises(WorkflowFailureError) as raised:
+        await harness.run({}, ["one"], recover=True)
+
+    error = raised.value.cause
+    assert isinstance(error, ActivityError)
+    assert isinstance(error.cause, ApplicationError)
+    assert error.cause.message == "The sandbox answered 503"
+    # The first connection and one per reconnect the turn allows, not forever.
+    assert connects == 1 + MAX_RECONNECTS_PER_TURN
 
 
 async def test_a_cli_that_cannot_run_fails_the_workflow(harness: Harness) -> None:
@@ -722,8 +765,12 @@ async def test_an_sdk_mcp_tool_runs_once_in_the_workflow(harness: Harness) -> No
 
 
 async def test_an_mcp_server_turned_off_stays_off_after_losing_claude_code(
-    harness: Harness,
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # A newer Claude Code (2.1.330, bundled with claude-agent-sdk 0.2.187)
+    # defers MCP tools behind tool search, so they'd be missing from every
+    # request's tool list. List them up front, as 2.1.301 does.
+    monkeypatch.setenv("ENABLE_TOOL_SEARCH", "false")
     reached, release = threading.Event(), threading.Event()
     tools_seen: list[list[str]] = []
 

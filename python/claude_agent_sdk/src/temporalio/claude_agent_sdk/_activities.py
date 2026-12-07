@@ -6,7 +6,7 @@ import asyncio
 import logging
 from typing import Any
 
-from claude_agent_sdk import Transport
+from claude_agent_sdk import ProcessError, Transport
 
 from temporalio import activity
 from temporalio.claude_agent_sdk._constants import (
@@ -176,6 +176,20 @@ class _ClaudeCodeConnection:
                     self._connection_hooks.on_message(message, self._query_context)
                 )
                 await handle.signal(request.signal_name, [message])
+        except ProcessError as error:
+            if self._closing:
+                return
+
+            # An exit code below 128 is Claude Code's own failure, such as a flag
+            # it rejects or a session it can't resume, which a new connection
+            # would repeat. A signal, from a crash or a kill, stays retryable:
+            # a negative code, or 128 plus the signal when Claude Code catches
+            # it (143 for SIGTERM).
+            if error.exit_code is not None and 0 < error.exit_code < 128:
+                raise ApplicationError(
+                    str(error), type=type(error).__name__, non_retryable=True
+                ) from error
+            raise
         except Exception:
             if self._closing:
                 return
