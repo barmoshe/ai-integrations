@@ -18,17 +18,8 @@ from temporalio.claude_agent_sdk._constants import (
     MAX_RECONNECTS_PER_TURN,
     MAX_WORKER_CONNECT_ATTEMPTS,
 )
-from temporalio.claude_agent_sdk._transport import TemporalTransport
-from temporalio.exceptions import ActivityError, ApplicationError, CancelledError
-
-
-def _should_raise(error: ActivityError) -> bool:
-    cause = error.cause
-
-    if isinstance(cause, CancelledError):
-        return True
-
-    return isinstance(cause, ApplicationError) and cause.non_retryable
+from temporalio.claude_agent_sdk._transport import TemporalTransport, _should_raise
+from temporalio.exceptions import ActivityError, ApplicationError
 
 
 class TemporalClaudeSDKClient(ClaudeSDKClient):
@@ -97,13 +88,13 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
 
                 return
             except ActivityError as error:
-                if attempt == MAX_WORKER_CONNECT_ATTEMPTS - 1:
-                    raise
-
-                if _should_raise(error):
-                    raise
-
                 await self.disconnect()
+
+                if attempt == MAX_WORKER_CONNECT_ATTEMPTS - 1 or _should_raise(error):
+                    raise
+            except BaseException:
+                await self.disconnect()
+                raise
 
     async def query(
         self,
@@ -178,6 +169,7 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
                         )
 
                         self._prompt = None
+                        self._temporal_transport.set_query_context(None)
                         reply_id = None
                         self._reconnects = 0
                         await self._temporal_transport.after_turn()
