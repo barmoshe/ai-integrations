@@ -61,6 +61,7 @@ from tests.helpers.workflows import (
     CliRunWorkflow,
     ForkingWorkflow,
     Hook,
+    JoiningWorkflow,
     OneShotWorkflow,
     PromptOnConnectWorkflow,
     ReconnectingWorkflow,
@@ -314,6 +315,37 @@ async def test_losing_claude_code_during_a_model_call_repeats_the_turn(
         return
     assert harness.asked == ["hello", "hello"]
     assert len(harness.cli_pids()) == 2
+
+
+@pytest.mark.usefixtures("fast_timeouts")
+async def test_a_prompt_that_joined_the_turn_is_sent_again_with_it(
+    harness: Harness,
+) -> None:
+    reached, release = threading.Event(), threading.Event()
+    after_the_crash: list[str] = []  # Each request's messages once Claude Code was lost
+
+    def answer(body: dict[str, Any]) -> str:
+        if not reached.is_set():
+            reached.set()
+            release.wait(30)
+        elif release.is_set():
+            after_the_crash.append(json.dumps(body["messages"]))
+        return "Hi."
+
+    harness.answers = {"prompt-one": answer, "prompt-two": answer}
+    async with harness.start(
+        JoiningWorkflow, str(harness.cli_path), "prompt-one"
+    ) as handle:
+        await until(reached.is_set)
+        await handle.execute_update(JoiningWorkflow.join, "prompt-two")
+        harness.kill_processes(getattr(signal, "SIGKILL", signal.SIGTERM))
+        release.set()
+        assert "Hi." in await handle.result()
+
+    # Both prompts of the turn, not only the last one sent.
+    sent_again = " ".join(after_the_crash)
+    assert "prompt-one" in sent_again
+    assert "prompt-two" in sent_again
 
 
 @pytest.mark.parametrize("sig", CLAUDE_CODE_CRASHES)

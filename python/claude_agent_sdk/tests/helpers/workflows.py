@@ -251,6 +251,36 @@ class ReconnectingWorkflow:
 
 
 @workflow.defn
+class JoiningWorkflow:
+    """Asks ``first``, sends each ``join`` Update's text while the turn runs, and reads until a result took in every prompt."""
+
+    def __init__(self) -> None:
+        self.client: TemporalClaudeSDKClient | None = None
+
+    @workflow.run
+    async def run(self, cli_path: str, first: str) -> list[str]:
+        results: list[str] = []
+        async with TemporalClaudeSDKClient(
+            sdk.ClaudeAgentOptions(cli_path=cli_path)
+        ) as client:
+            self.client = client
+            await client.query(first)
+            async for message in client.receive_messages():
+                if isinstance(message, sdk.ResultMessage):
+                    results.append(message.result or "")
+                    # Done once no prompt waits for a result (a client without the list: at the first result).
+                    if not getattr(client, "_prompts", None):
+                        break
+        return results
+
+    @workflow.update
+    async def join(self, text: str) -> None:
+        await workflow.wait_condition(lambda: self.client is not None)
+        assert self.client is not None
+        await self.client.query(text)
+
+
+@workflow.defn
 class PromptOnConnectWorkflow:
     """Connects with ``prompt``, whose write waits in a ``before_write`` hook until the Workflow is cancelled."""
 

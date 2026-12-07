@@ -1,7 +1,7 @@
 """A ``ClaudeSDKClient`` that survives losing Claude Code."""
 
 import dataclasses
-from collections.abc import AsyncIterable, AsyncIterator
+from collections.abc import AsyncIterable, AsyncIterator, Sequence
 from typing import Any, Self
 
 from claude_agent_sdk import (
@@ -20,6 +20,35 @@ from temporalio.claude_agent_sdk._constants import (
 )
 from temporalio.claude_agent_sdk._transport import TemporalTransport, _should_raise
 from temporalio.exceptions import ActivityError, ApplicationError
+
+_LISTED_UUIDS_MAX = 64
+"""Claude Code lists at most this many uuids in a result's ``user_message_uuids``."""
+
+
+@dataclasses.dataclass(eq=False)  # Found by identity in the turn's list
+class _Prompt:
+    """A prompt of the turn in progress, kept until a result says Claude Code took it in."""
+
+    text: str
+    session_id: str
+    uuid: str = ""
+    """The uuid it was last written under."""
+
+
+def _not_taken_in(prompts: Sequence[_Prompt], result: ResultMessage) -> list[_Prompt]:
+    """The prompts ``result`` doesn't list as taken in, which start the next turn.
+
+    Without a usable list (an older Claude Code, an interrupted or failed turn, or a
+    list at Claude Code's limit) the turn is taken to have answered them all.
+    """
+    taken_in: list[str] | None = getattr(result, "user_message_uuids", None)
+    if not taken_in or len(taken_in) >= _LISTED_UUIDS_MAX:
+        return []
+    return [prompt for prompt in prompts if prompt.uuid not in taken_in]
+
+
+async def _single(message: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
+    yield message
 
 
 class TemporalClaudeSDKClient(ClaudeSDKClient):
@@ -45,7 +74,9 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
 
         self._session_id = options.resume
         self._reply_id = options.resume_session_at
-        self._prompt: str | None = None
+        self._prompts: list[
+            _Prompt
+        ] = []  # Sent again, in order, if Claude Code is lost first
         self._disabled_mcp_servers: dict[str, None] = {}
         self._reconnects = 0  # Within the turn in progress
 
@@ -66,9 +97,12 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
                 "Streamed prompts are not currently supported. Pass the prompt as a string."
             )
 
-        if isinstance(prompt, str):
-            self._prompt = prompt
+        # A connection the caller opens starts a turn of its own: a turn left unfinished isn't sent again.
+        self._prompts = [_Prompt(prompt, "default")] if isinstance(prompt, str) else []
+        await self._start(self._prompts)
 
+    async def _start(self, prompts: Sequence[_Prompt]) -> None:
+        """Start Claude Code after the last finished turn and send ``prompts``, retrying if it fails to start."""
         # Resume after the last finished turn, or start a new session if none finished.
         self.options = dataclasses.replace(
             self.options, resume=self._session_id, resume_session_at=self._reply_id
@@ -83,8 +117,8 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
                 for server in self._disabled_mcp_servers:
                     await super().toggle_mcp_server(server, False)
 
-                if prompt is not None:
-                    await super().query(prompt)
+                for prompt in prompts:
+                    await self._send(prompt)
 
                 return
             except ActivityError as error:
@@ -109,19 +143,38 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
                 "Streamed prompts are not currently supported. Pass the prompt as a string."
             )
 
-        self._prompt = prompt  # Sent again if Claude Code is lost before the result
+        sent = _Prompt(prompt, session_id)
+        self._prompts.append(sent)
         self._temporal_transport.set_query_context(query_context)
 
         while True:
             try:
-                await super().query(prompt, session_id)
+                await self._send(sent)
                 return
             except ActivityError as error:
                 if _should_raise(error) or not self._may_reconnect():
                     raise
 
+                # Send the turn's earlier prompts again, then this one.
                 await self.disconnect()
-                await self.connect()
+                earlier = (
+                    self._prompts[: self._prompts.index(sent)]
+                    if sent in self._prompts
+                    else []
+                )
+                await self._start(earlier)
+
+    async def _send(self, prompt: _Prompt) -> None:
+        """Write ``prompt`` under a new uuid, which the result that takes it in lists."""
+        prompt.uuid = self._temporal_transport._workflow_uuid()  # pyright: ignore[reportPrivateUsage]
+        message = {
+            "type": "user",
+            "message": {"role": "user", "content": prompt.text},
+            "parent_tool_use_id": None,
+            "session_id": prompt.session_id,
+            "uuid": prompt.uuid,
+        }
+        await super().query(_single(message), prompt.session_id)
 
     async def set_permission_mode(self, mode: PermissionMode) -> None:
         """Change the permission mode, and start Claude Code with it if it is lost."""
@@ -168,8 +221,10 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
                             resume_drops_turn=None,
                         )
 
-                        self._prompt = None
-                        self._temporal_transport.set_query_context(None)
+                        # A prompt the result doesn't list starts the next turn.
+                        self._prompts = _not_taken_in(self._prompts, message)
+                        if not self._prompts:
+                            self._temporal_transport.set_query_context(None)
                         reply_id = None
                         self._reconnects = 0
                         await self._temporal_transport.after_turn()
@@ -180,7 +235,7 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
                     raise
 
                 await self.disconnect()
-                await self.connect(self._prompt)
+                await self._start(self._prompts)
                 reply_id = None
 
     def _may_reconnect(self) -> bool:

@@ -16,6 +16,7 @@ from claude_agent_sdk import (
     ClaudeAgentOptions,
     ClaudeSDKError,
     CLINotFoundError,
+    ResultMessage,
     Transport,
 )
 
@@ -28,6 +29,10 @@ from temporalio.claude_agent_sdk import (
     SubprocessConnector,
     TemporalClaudeSDKClient,
     TemporalTransport,
+)
+from temporalio.claude_agent_sdk._client import (
+    _not_taken_in,  # pyright: ignore[reportPrivateUsage]
+    _Prompt,  # pyright: ignore[reportPrivateUsage]
 )
 from temporalio.claude_agent_sdk._constants import MAX_RECONNECTS_PER_TURN, WRITE
 from temporalio.claude_agent_sdk._transport import (
@@ -213,6 +218,43 @@ def test_the_client_reconnects_a_bounded_number_of_times_per_turn() -> None:
     allowed = [client._may_reconnect() for _ in range(MAX_RECONNECTS_PER_TURN + 1)]  # pyright: ignore[reportPrivateUsage]
 
     assert allowed == [True] * MAX_RECONNECTS_PER_TURN + [False]
+
+
+def result_taking_in(uuids: list[str] | None) -> ResultMessage:
+    return cast(Any, ResultMessage)(
+        subtype="success",
+        duration_ms=0,
+        duration_api_ms=0,
+        is_error=False,
+        num_turns=1,
+        session_id="session",
+        user_message_uuids=uuids,
+    )
+
+
+@pytest.mark.skipif(
+    "user_message_uuids" not in ResultMessage.__dataclass_fields__,
+    reason="this Claude Agent SDK has no user_message_uuids",
+)
+@pytest.mark.parametrize(
+    ("taken_in", "left"),
+    [
+        (["one"], ["two"]),
+        (["one", "two"], []),
+        # No usable list: the turn answered them all, as without the list.
+        (None, []),
+        ([], []),
+        ([f"other-{n}" for n in range(64)], []),
+    ],
+)
+def test_a_result_leaves_the_prompts_it_did_not_take_in_for_the_next_turn(
+    taken_in: list[str] | None, left: list[str]
+) -> None:
+    prompts = [_Prompt("1", "default", "one"), _Prompt("2", "default", "two")]
+
+    remaining = _not_taken_in(prompts, result_taking_in(taken_in))
+
+    assert [prompt.uuid for prompt in remaining] == left
 
 
 def test_settings_are_json_not_a_file_path() -> None:
