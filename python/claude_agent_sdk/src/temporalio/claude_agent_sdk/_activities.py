@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import AsyncIterator
 from typing import Any
@@ -34,6 +35,8 @@ BATCH_WINDOW = 0.025
 """How long the read Activity gathers Claude Code's messages into one Signal after the first."""
 BATCH_LIMIT = 64
 """The most messages one Signal carries."""
+BATCH_BYTES = 256 * 1024
+"""The most characters of JSON one Signal carries, half the Event History's 512 KiB payload warning; a longer message goes alone."""
 
 logger = logging.getLogger(__name__)
 
@@ -180,7 +183,10 @@ class _ClaudeCodeConnection:
                     await asyncio.shield(
                         self._connection_hooks.on_message(message, self._query_context)
                     )
-                await handle.signal(request.signal_name, batch)
+                await handle.signal(
+                    request.signal_name,
+                    [self._connection_hooks.for_workflow(message) for message in batch],
+                )
         except ProcessError as error:
             if self._closing:
                 return
@@ -222,13 +228,18 @@ class _ClaudeCodeConnection:
         return self._transport
 
 
+def _size(message: dict[str, Any]) -> int:
+    return len(json.dumps(message, default=str))
+
+
 async def _batches(
     messages: AsyncIterator[dict[str, Any]],
 ) -> AsyncIterator[list[dict[str, Any]]]:
     """Claude Code's messages in batches, one per Signal: what arrives within ``BATCH_WINDOW`` of the
-    first, up to ``BATCH_LIMIT``. A control request ends its batch at once, since the Workflow must
-    answer it before Claude Code goes on. Order is kept, and an error in reading reaches the caller
-    after the messages read before it.
+    first, up to ``BATCH_LIMIT`` messages and ``BATCH_BYTES`` of JSON (a longer message goes alone).
+    A control request ends its batch at once, since the Workflow must answer it before Claude Code
+    goes on. Order is kept, and an error in reading reaches the caller after the messages read
+    before it.
     """
     queue: asyncio.Queue[dict[str, Any] | BaseException | None] = asyncio.Queue()
 
@@ -244,14 +255,19 @@ async def _batches(
             await queue.put(None)
 
     reader = asyncio.create_task(pump())
+    carried: dict[str, Any] | None = (
+        None  # read, but it would have made the last batch too long
+    )
     try:
         while True:
-            first = await queue.get()
+            first = carried if carried is not None else await queue.get()
+            carried = None
             if first is None:
                 return
             if isinstance(first, BaseException):
                 raise first
             batch = [first]
+            size = _size(first)
             end: BaseException | None | bool = False
             deadline = asyncio.get_running_loop().time() + BATCH_WINDOW
             while first.get("type") != "control_request" and len(batch) < BATCH_LIMIT:
@@ -265,7 +281,11 @@ async def _batches(
                 if item is None or isinstance(item, BaseException):
                     end = item
                     break
+                if size + (item_size := _size(item)) > BATCH_BYTES:
+                    carried = item
+                    break
                 batch.append(item)
+                size += item_size
                 if item.get("type") == "control_request":
                     break
             yield batch

@@ -57,6 +57,16 @@ class ConnectionHooks:
     async def on_message(self, message: Output, query_context: Any) -> None:  # pyright: ignore[reportUnusedParameter]
         """Run for each message from Claude Code, with the context of the query in progress, before the read Activity signals it to the Workflow."""
 
+    def for_workflow(self, message: Output) -> Output:
+        """Return the message as the read Activity signals it to the Workflow, after ``on_message``; by default, unchanged.
+
+        Each message signalled is kept in the Workflow's Event History, where one payload may be
+        at most 2 MiB by default, and a Read of a file or a screenshot can pass that. A hook that
+        keeps the full message itself (in ``on_message``) can return a smaller copy, such as one
+        without file contents or images. The Workflow's Claude Agent SDK sees only the copy.
+        """
+        return message
+
 
 @dataclass
 class ConnectActivityInput:

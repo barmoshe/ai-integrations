@@ -8,7 +8,8 @@ from typing import Any
 
 import pytest
 
-from temporalio.claude_agent_sdk._activities import BATCH_LIMIT, _batches
+from temporalio.claude_agent_sdk import ConnectionHooks
+from temporalio.claude_agent_sdk._activities import BATCH_BYTES, BATCH_LIMIT, _batches
 
 
 async def stream(*items: tuple[float, Any]) -> AsyncIterator[dict[str, Any]]:
@@ -56,3 +57,24 @@ async def test_an_error_reaches_the_caller_after_what_came_before_it() -> None:
         ):
             seen.append([m["id"] for m in batch])
     assert seen == [["a"]]
+
+
+async def test_a_batch_stops_short_of_the_byte_cap_and_a_long_message_goes_alone() -> (
+    None
+):
+    third = "x" * (BATCH_BYTES // 3)
+    batches = await collect(
+        stream(
+            (0, {"id": "a", "text": third}),
+            (0, {"id": "b", "text": third}),
+            (0, {"id": "c", "text": third}),
+            (0, {"id": "long", "text": "x" * (2 * BATCH_BYTES)}),
+            (0, {"id": "d"}),
+        )
+    )
+    assert batches == [["a", "b"], ["c"], ["long"], ["d"]]
+
+
+def test_the_workflow_gets_each_message_unchanged_by_default() -> None:
+    message = {"type": "user", "message": {"content": "x" * 10}}
+    assert ConnectionHooks().for_workflow(message) is message
