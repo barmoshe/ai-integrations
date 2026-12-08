@@ -56,6 +56,7 @@ from tests.helpers.harness import (
     say,
 )
 from tests.helpers.workflows import (
+    CancelQueuedWorkflow,
     Chat,
     ChatWorkflow,
     CliRunWorkflow,
@@ -65,6 +66,7 @@ from tests.helpers.workflows import (
     OneShotWorkflow,
     PromptOnConnectWorkflow,
     ReconnectingWorkflow,
+    RestartJoiningWorkflow,
     StreamingWorkflow,
     bash,
     tool_use,
@@ -346,6 +348,65 @@ async def test_a_prompt_that_joined_the_turn_is_sent_again_with_it(
     sent_again = " ".join(after_the_crash)
     assert "prompt-one" in sent_again
     assert "prompt-two" in sent_again
+
+
+@pytest.mark.usefixtures("fast_timeouts")
+async def test_a_prompt_sent_while_claude_code_restarts_is_written_once(
+    harness: Harness,
+) -> None:
+    reached, release = threading.Event(), threading.Event()
+    after_the_crash: list[str] = []  # Each request's messages once Claude Code was lost
+
+    def answer(body: dict[str, Any]) -> str:
+        if not reached.is_set():
+            reached.set()
+            release.wait(30)
+        elif release.is_set():
+            after_the_crash.append(json.dumps(body["messages"]))
+        return "Hi."
+
+    harness.answers = {"prompt-one": answer, "prompt-two": answer}
+    async with harness.start(
+        RestartJoiningWorkflow, str(harness.cli_path), "prompt-one"
+    ) as handle:
+        await until(reached.is_set)
+        harness.kill_processes(getattr(signal, "SIGKILL", signal.SIGTERM))
+        release.set()
+        # Sent while the client starts Claude Code again: it joins the restart, not a dead connection.
+        await handle.execute_update(RestartJoiningWorkflow.join, "prompt-two")
+        assert "Hi." in await handle.result()
+
+    assert any("prompt-two" in sent for sent in after_the_crash)
+    assert all(
+        sent.count("prompt-two") == 1
+        for sent in after_the_crash
+        if "prompt-two" in sent
+    )
+
+
+async def test_a_queued_prompt_can_be_cancelled_before_claude_code_reads_it(
+    harness: Harness,
+) -> None:
+    reached, release = threading.Event(), threading.Event()
+
+    def answer(body: dict[str, Any]) -> str:
+        del body
+        reached.set()
+        release.wait(30)
+        return "Hi."
+
+    harness.answers = {"prompt-one": answer, "prompt-two": "Not asked."}
+    async with harness.start(
+        CancelQueuedWorkflow, str(harness.cli_path), "prompt-one", "prompt-two"
+    ) as handle:
+        await until(reached.is_set)
+        cancelled = await handle.execute_update(CancelQueuedWorkflow.cancel_last)
+        release.set()
+        # The cancelled prompt doesn't stay pending, so reading until none is ends.
+        assert await handle.result() == ["Hi."]
+
+    assert cancelled is True
+    assert "prompt-two" not in harness.asked
 
 
 @pytest.mark.parametrize("sig", CLAUDE_CODE_CRASHES)

@@ -1,8 +1,9 @@
 """A ``ClaudeSDKClient`` that survives losing Claude Code."""
 
+import asyncio
 import dataclasses
 from collections.abc import AsyncIterable, AsyncIterator, Sequence
-from typing import Any, Self
+from typing import Any, NamedTuple, Self
 
 from claude_agent_sdk import (
     AssistantMessage,
@@ -33,6 +34,17 @@ class _Prompt:
     session_id: str
     uuid: str = ""
     """The uuid it was last written under."""
+    connection: int = -1
+    """The connection it was last written on; a prompt not written on the current one is written by the next start."""
+
+
+class PendingPrompt(NamedTuple):
+    """A prompt written to Claude Code that no result has taken in yet."""
+
+    uuid: str
+    """The uuid it was last written under, which the result that takes it in lists."""
+    text: str
+    """The prompt."""
 
 
 def _not_taken_in(prompts: Sequence[_Prompt], result: ResultMessage) -> list[_Prompt]:
@@ -79,6 +91,9 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
         ] = []  # Sent again, in order, if Claude Code is lost first
         self._disabled_mcp_servers: dict[str, None] = {}
         self._reconnects = 0  # Within the turn in progress
+        self._connection = 0  # Counts the connections Claude Code was started on
+        self._steady = asyncio.Event()  # Set while no reconnect is running
+        self._steady.set()
 
         self._temporal_transport = TemporalTransport(options, **transport_kwargs)
         super().__init__(options, transport=self._temporal_transport)
@@ -99,15 +114,59 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
 
         # A connection the caller opens starts a turn of its own: a turn left unfinished isn't sent again.
         self._prompts = [_Prompt(prompt, "default")] if isinstance(prompt, str) else []
-        await self._start(self._prompts)
+        try:
+            await self._start()
+        except ActivityError as error:
+            if _should_raise(error) or not self._may_reconnect():
+                raise
+            await self._reconnect()
 
-    async def _start(self, prompts: Sequence[_Prompt]) -> None:
-        """Start Claude Code after the last finished turn and send ``prompts``, retrying if it fails to start."""
+    @property
+    def pending_prompts(self) -> tuple[PendingPrompt, ...]:
+        """The prompts written to Claude Code that no result has taken in yet, in order."""
+        return tuple(
+            PendingPrompt(prompt.uuid, prompt.text) for prompt in self._prompts
+        )
+
+    @property
+    def restarting(self) -> bool:
+        """Whether Claude Code is being started again after it was lost."""
+        return not self._steady.is_set()
+
+    @property
+    def checkpoint(self) -> tuple[str | None, str | None]:
+        """The session and the last finished reply a new connection resumes at."""
+        return self._session_id, self._reply_id
+
+    async def _reconnect(self) -> None:
+        """Start Claude Code again and write every pending prompt, once; a second caller waits for the first.
+
+        A failure while doing so counts against the turn's reconnects, like the one that started it.
+        """
+        if not self._steady.is_set():
+            await self._steady.wait()
+            return
+        self._steady.clear()
+        try:
+            while True:
+                await self.disconnect()
+                try:
+                    await self._start()
+                    return
+                except ActivityError as error:
+                    if _should_raise(error) or not self._may_reconnect():
+                        raise
+        finally:
+            self._steady.set()
+
+    async def _start(self) -> None:
+        """Start Claude Code after the last finished turn and write the pending prompts, retrying if it fails to start."""
         # Resume after the last finished turn, or start a new session if none finished.
         self.options = dataclasses.replace(
             self.options, resume=self._session_id, resume_session_at=self._reply_id
         )
         self._temporal_transport.set_options(self.options)
+        self._connection += 1
 
         # Catch Worker errors that occur after Transport.connect, such as during the SDK's initialize handshake.
         for attempt in range(MAX_WORKER_CONNECT_ATTEMPTS):
@@ -117,10 +176,7 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
                 for server in self._disabled_mcp_servers:
                     await super().toggle_mcp_server(server, False)
 
-                for prompt in prompts:
-                    await self._send(prompt)
-
-                return
+                break
             except ActivityError as error:
                 await self.disconnect()
 
@@ -129,6 +185,17 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
             except BaseException:
                 await self.disconnect()
                 raise
+
+        # Write each pending prompt once, a prompt queued while this runs included. A failure here
+        # stops Claude Code and reaches the caller, which counts it as a reconnect.
+        try:
+            while unsent := [
+                p for p in self._prompts if p.connection != self._connection
+            ]:
+                await self._send(unsent[0])
+        except BaseException:
+            await self.disconnect()
+            raise
 
     async def query(
         self,
@@ -147,26 +214,22 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
         self._prompts.append(sent)
         self._temporal_transport.set_query_context(query_context)
 
-        while True:
-            try:
-                await self._send(sent)
-                return
-            except ActivityError as error:
-                if _should_raise(error) or not self._may_reconnect():
-                    raise
+        if not self._steady.is_set():
+            return  # The reconnect in progress writes it, after the turn's earlier prompts.
 
-                # Send the turn's earlier prompts again, then this one.
-                await self.disconnect()
-                earlier = (
-                    self._prompts[: self._prompts.index(sent)]
-                    if sent in self._prompts
-                    else []
-                )
-                await self._start(earlier)
+        try:
+            await self._send(sent)
+        except ActivityError as error:
+            if _should_raise(error) or not self._may_reconnect():
+                raise
+
+            # Start again: the turn's prompts, this one included, are each written once, in order.
+            await self._reconnect()
 
     async def _send(self, prompt: _Prompt) -> None:
         """Write ``prompt`` under a new uuid, which the result that takes it in lists."""
         prompt.uuid = self._temporal_transport._workflow_uuid()  # pyright: ignore[reportPrivateUsage]
+        prompt.connection = self._connection
         message = {
             "type": "user",
             "message": {"role": "user", "content": prompt.text},
@@ -175,6 +238,32 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
             "uuid": prompt.uuid,
         }
         await super().query(_single(message), prompt.session_id)
+
+    async def interrupt(self) -> None:
+        """Interrupt the turn, once a reconnect in progress has finished."""
+        await self._steady.wait()
+        await super().interrupt()
+
+    async def cancel_queued(self, uuid: str) -> bool:
+        """Drop a pending prompt Claude Code hasn't read yet, so it never runs and isn't written again.
+
+        Sends Claude Code's ``cancel_async_message`` request for the prompt written under ``uuid``.
+
+        Returns:
+            Whether Claude Code dropped it; a prompt it already read stays pending.
+        """
+        await self._steady.wait()
+        if self._query is None:
+            return False
+        response = await self._query._send_control_request(  # pyright: ignore[reportPrivateUsage]
+            {"subtype": "cancel_async_message", "message_uuid": uuid}
+        )
+        if not response.get("cancelled"):
+            return False
+        self._prompts = [prompt for prompt in self._prompts if prompt.uuid != uuid]
+        if not self._prompts:
+            self._temporal_transport.set_query_context(None)
+        return True
 
     async def set_permission_mode(self, mode: PermissionMode) -> None:
         """Change the permission mode, and start Claude Code with it if it is lost."""
@@ -199,6 +288,8 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
         """Yield Claude Code's messages, reconnecting and repeating the turn if Claude Code is lost."""
         reply_id = None  # The latest top-level transcript entry of the turn in progress
         while True:
+            await self._steady.wait()
+            connection = self._connection
             try:
                 async for message in super().receive_messages():
                     if (
@@ -229,13 +320,16 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
                         self._reconnects = 0
                         await self._temporal_transport.after_turn()
                     yield message
+                # The messages end when their connection closes: if a reconnect replaced it, read the new one.
+                if not self._steady.is_set() or self._connection != connection:
+                    reply_id = None
+                    continue
                 return
             except ActivityError as error:
                 if _should_raise(error) or not self._may_reconnect():
                     raise
 
-                await self.disconnect()
-                await self._start(self._prompts)
+                await self._reconnect()
                 reply_id = None
 
     def _may_reconnect(self) -> bool:

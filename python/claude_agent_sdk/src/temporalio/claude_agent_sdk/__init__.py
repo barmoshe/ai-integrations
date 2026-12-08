@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from temporalio.claude_agent_sdk._client import TemporalClaudeSDKClient
+from temporalio.claude_agent_sdk._client import PendingPrompt, TemporalClaudeSDKClient
 from temporalio.claude_agent_sdk._plugin import ClaudeAgentSDKPlugin
 from temporalio.claude_agent_sdk._subprocess import SubprocessConnector
 from temporalio.claude_agent_sdk._transport import TemporalTransport
@@ -21,6 +21,7 @@ __all__ = [
     "ConnectActivityInput",
     "ConnectionHooks",
     "Output",
+    "PendingPrompt",
     "SubprocessConnector",
     "TemporalClaudeSDKClient",
     "TemporalTransport",

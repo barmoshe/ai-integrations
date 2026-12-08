@@ -281,6 +281,80 @@ class JoiningWorkflow:
 
 
 @workflow.defn
+class RestartJoiningWorkflow:
+    """Asks ``first``; when Claude Code is lost, holds the reconnect until a ``join`` Update sends its prompt, then reads until every prompt was taken in."""
+
+    def __init__(self) -> None:
+        self.client: TemporalClaudeSDKClient | None = None
+        self.connects = 0
+        self.joining = False
+
+    @workflow.run
+    async def run(self, cli_path: str, first: str) -> list[str]:
+        async def before_connect(task_queue: str) -> None:
+            del task_queue
+            self.connects += 1
+            if self.connects == 2:  # The reconnect after Claude Code was lost
+                await workflow.wait_condition(lambda: self.joining)
+                await workflow.sleep(
+                    1
+                )  # The join's prompt reaches the client mid-reconnect
+
+        results: list[str] = []
+        async with TemporalClaudeSDKClient(
+            sdk.ClaudeAgentOptions(cli_path=cli_path),
+            hooks={"before_connect": before_connect},
+        ) as client:
+            self.client = client
+            await client.query(first)
+            async for message in client.receive_messages():
+                if isinstance(message, sdk.ResultMessage):
+                    results.append(message.result or "")
+                    if not getattr(client, "_prompts", None):
+                        break
+        return results
+
+    @workflow.update
+    async def join(self, text: str) -> None:
+        await workflow.wait_condition(lambda: self.connects >= 2)
+        assert self.client is not None
+        self.joining = True
+        await self.client.query(text)
+
+
+@workflow.defn
+class CancelQueuedWorkflow:
+    """Asks ``first`` then ``second``; a ``cancel_last`` Update drops ``second`` before Claude Code reads it."""
+
+    def __init__(self) -> None:
+        self.client: TemporalClaudeSDKClient | None = None
+
+    @workflow.run
+    async def run(self, cli_path: str, first: str, second: str) -> list[str]:
+        results: list[str] = []
+        async with TemporalClaudeSDKClient(
+            sdk.ClaudeAgentOptions(cli_path=cli_path)
+        ) as client:
+            self.client = client
+            await client.query(first)
+            await client.query(second)
+            async for message in client.receive_messages():
+                if isinstance(message, sdk.ResultMessage):
+                    results.append(message.result or "")
+                    if not client.pending_prompts:
+                        break
+        return results
+
+    @workflow.update
+    async def cancel_last(self) -> bool:
+        await workflow.wait_condition(
+            lambda: self.client is not None and len(self.client.pending_prompts) == 2
+        )
+        assert self.client is not None
+        return await self.client.cancel_queued(self.client.pending_prompts[-1].uuid)
+
+
+@workflow.defn
 class PromptOnConnectWorkflow:
     """Connects with ``prompt``, whose write waits in a ``before_write`` hook until the Workflow is cancelled."""
 
