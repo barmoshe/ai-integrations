@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import AsyncIterator
 from typing import Any
 
 from claude_agent_sdk import ProcessError, Transport
@@ -28,6 +29,11 @@ from temporalio.claude_agent_sdk._types import (
     WriteActivityInput,
 )
 from temporalio.exceptions import ApplicationError
+
+BATCH_WINDOW = 0.025
+"""How long the read Activity gathers Claude Code's messages into one Signal after the first."""
+BATCH_LIMIT = 64
+"""The most messages one Signal carries."""
 
 logger = logging.getLogger(__name__)
 
@@ -168,12 +174,13 @@ class _ClaudeCodeConnection:
         transport = self._running_transport()
 
         try:
-            async for message in transport.read_messages():
-                # TODO: Remove the shield once https://github.com/temporalio/sdk-python/pull/2214 is released.
-                await asyncio.shield(
-                    self._connection_hooks.on_message(message, self._query_context)
-                )
-                await handle.signal(request.signal_name, [message])
+            async for batch in _batches(transport.read_messages()):
+                for message in batch:
+                    # TODO: Remove the shield once https://github.com/temporalio/sdk-python/pull/2214 is released.
+                    await asyncio.shield(
+                        self._connection_hooks.on_message(message, self._query_context)
+                    )
+                await handle.signal(request.signal_name, batch)
         except ProcessError as error:
             if self._closing:
                 return
@@ -213,3 +220,62 @@ class _ClaudeCodeConnection:
                 "No Claude Code connection established.", non_retryable=True
             )
         return self._transport
+
+
+async def _batches(
+    messages: AsyncIterator[dict[str, Any]],
+) -> AsyncIterator[list[dict[str, Any]]]:
+    """Claude Code's messages in batches, one per Signal: what arrives within ``BATCH_WINDOW`` of the
+    first, up to ``BATCH_LIMIT``. A control request ends its batch at once, since the Workflow must
+    answer it before Claude Code goes on. Order is kept, and an error in reading reaches the caller
+    after the messages read before it.
+    """
+    queue: asyncio.Queue[dict[str, Any] | BaseException | None] = asyncio.Queue()
+
+    async def pump() -> None:
+        try:
+            async for message in messages:
+                await queue.put(message)
+        except (
+            BaseException
+        ) as error:  # handed over in order, after what came before it
+            await queue.put(error)
+        else:
+            await queue.put(None)
+
+    reader = asyncio.create_task(pump())
+    try:
+        while True:
+            first = await queue.get()
+            if first is None:
+                return
+            if isinstance(first, BaseException):
+                raise first
+            batch = [first]
+            end: BaseException | None | bool = False
+            deadline = asyncio.get_running_loop().time() + BATCH_WINDOW
+            while first.get("type") != "control_request" and len(batch) < BATCH_LIMIT:
+                left = deadline - asyncio.get_running_loop().time()
+                if left <= 0:
+                    break
+                try:
+                    item = await asyncio.wait_for(queue.get(), left)
+                except TimeoutError:
+                    break
+                if item is None or isinstance(item, BaseException):
+                    end = item
+                    break
+                batch.append(item)
+                if item.get("type") == "control_request":
+                    break
+            yield batch
+            if end is None:
+                return
+            if isinstance(end, BaseException):
+                raise end
+    finally:
+        reader.cancel()
+        try:
+            await reader
+        except BaseException:  # noqa: BLE001  # its error was handed over, or it was cancelled
+            pass

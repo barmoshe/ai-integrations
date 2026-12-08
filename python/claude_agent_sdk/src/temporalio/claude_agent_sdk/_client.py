@@ -15,6 +15,7 @@ from claude_agent_sdk import (
     UserMessage,
 )
 
+from temporalio import workflow
 from temporalio.claude_agent_sdk._constants import (
     MAX_RECONNECTS_PER_TURN,
     MAX_WORKER_CONNECT_ATTEMPTS,
@@ -172,6 +173,7 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
         for attempt in range(MAX_WORKER_CONNECT_ATTEMPTS):
             try:
                 await super().connect()
+                self._no_run_end_ceiling()
 
                 for server in self._disabled_mcp_servers:
                     await super().toggle_mcp_server(server, False)
@@ -196,6 +198,23 @@ class TemporalClaudeSDKClient(ClaudeSDKClient):
         except BaseException:
             await self.disconnect()
             raise
+
+    def _no_run_end_ceiling(self) -> None:
+        """Keep the Claude Agent SDK from timing the wait between turns.
+
+        After each result the SDK sleeps for the run-end ceiling (10 minutes) in case background
+        work keeps Claude Code "running"; in a Workflow every such sleep is a durable timer, two a
+        turn, and in client mode nothing waits on it. Claude Code's own ceiling (its environment)
+        is left as it is. Behind a patch, so a Workflow that recorded these timers still replays.
+        """
+        if (
+            self._query is None
+            or not workflow.in_workflow()
+            or not workflow.patched("claude-agent-sdk-no-run-end-ceiling")
+        ):
+            return
+        self._query._run_end_ceiling_ms = 0  # pyright: ignore[reportPrivateUsage]
+        self._query._clear_run_end_ceiling()  # pyright: ignore[reportPrivateUsage]
 
     async def query(
         self,
