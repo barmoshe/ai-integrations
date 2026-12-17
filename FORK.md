@@ -6,7 +6,10 @@ This branch is the core of B2OS (a personal agent OS) on Temporal's Claude Agent
 reaches. Every change has a way back upstream and a condition for dropping it. When Temporal releases the
 integration again, each row is checked against the release, and the branch shrinks toward Temporal's own package.
 
-The package and import names are upstream's (`temporalio-claude-agent-sdk`, `temporalio.claude_agent_sdk`),
+For B2OS 0.0.2 the fork also carries `python/openai_codex`, with upstream's names
+(`temporalio-openai-codex`, `temporalio.openai_codex`).
+
+The Claude package and import names are upstream's (`temporalio-claude-agent-sdk`, `temporalio.claude_agent_sdk`),
 so a change here applies upstream as it is. Use it through a git source, never next to Temporal's package:
 
 ```toml
@@ -36,6 +39,7 @@ Open in 0.0.4, from Temporal's review bot on #759 and left to upstream:
 
 | Change | Why | Upstream | Drop when |
 |---|---|---|---|
+| `python/openai_codex` accepts `openai-codex>=0.161.0,<0.179.0` (lock 0.178.0) and `tests/helpers/model.py` omits `-c model_supports_reasoning=false` | Upstream's `<0.164.0` excludes 0.178.0, whose bundled CLI rejects the option before the first model request. All 81 tests pass without it on both 0.161.0 and 0.178.0 | to propose the range and fixture change together to Temporal | upstream releases a compatible range and fixture. Remove the SDK and CLI cutoffs on 2026-12-30, once 0.178.0 clears the two-week cooldown |
 | `claude-agent-sdk>=0.2.163,<0.3` (lock 0.2.188; 0.2.190, with its `--flag=value` command line, once the two-week cooldown passes on 18/12) | 0.0.4 still requires `<0.2.169`, so apps on a newer SDK can't adopt it; the private SDK parts it uses (`SubprocessCLITransport` with its `_build_command` and `_cli_path`, `types._configure_can_use_tool`, and `Query._send_control_request` for `cancel_queued`) still exist in 0.2.190 | issue #767, PR #770 | #770 or an equal range is released |
 | `TemporalTransport` rejects `options.session_store` with a `ValueError` | The SDK would call the store's `append()` from Workflow code, where replay repeats it, and loads a stored session only for its own transport | PR #770 | #770 is released |
 | `options.client_app` reaches Claude Code as `CLAUDE_AGENT_SDK_CLIENT_APP`, over `options.env` | `_connect_input()` dropped it, so the CLI got no identifier or a conflicting one | PR #770 | #770 is released |
